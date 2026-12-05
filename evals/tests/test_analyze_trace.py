@@ -69,6 +69,7 @@ class AnalyzeTraceTests(unittest.TestCase):
                 "cache_hit_ratio": 0.25,
                 "shell_command_count": 4,
                 "failed_command_count": 2,
+                "nonzero_command_exit_count": 1,
                 "unknown_command_outcome_count": 0,
                 "repeated_commands": {"ls": 2},
                 "agent_message_count": 2,
@@ -93,6 +94,22 @@ class AnalyzeTraceTests(unittest.TestCase):
             "reasoning_output_tokens": None,
         })
         self.assertIsNone(summary["cache_hit_ratio"])
+        self.assertEqual(summary["nonzero_command_exit_count"], 0)
+
+    def test_nonzero_exits_use_the_last_integer_code_on_each_command(self):
+        self.write_trace(
+            item_event("started", "retry", type="command_execution", exit_code=1),
+            item_event("completed", "retry", exit_code=0),
+            item_event("updated", "signal", type="command_execution", exit_code=-2),
+            item_event("completed", "signal", exit_code=True),
+            item_event("completed", "failed", type="command_execution", status="failed"),
+            item_event("completed", "other", type="file_change", exit_code=1),
+            {"type": "turn.completed"},
+        )
+
+        summary = analyze_trace(self.trace)
+        self.assertEqual(summary["failed_command_count"], 2)
+        self.assertEqual(summary["nonzero_command_exit_count"], 1)
 
     def test_cache_metrics_require_consistent_input_counts(self):
         for cached, uncached, ratio in ((0, 10, 0.0), (None, None, None), (11, None, None)):

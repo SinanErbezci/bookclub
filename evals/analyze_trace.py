@@ -88,6 +88,7 @@ def analyze_trace(path):
     item_counts = Counter()
     commands = Counter()
     failed_command_count = 0
+    nonzero_command_exit_count = 0
     unknown_command_outcome_count = 0
     for item in items.values():
         item_type = item.get("type")
@@ -100,7 +101,10 @@ def analyze_trace(path):
                 commands[command] += 1
             status = item.get("status")
             exit_code = item.get("exit_code")
-            if status == "failed" or exit_code not in (None, 0):
+            nonzero_exit = exit_code not in (None, 0)
+            if nonzero_exit:
+                nonzero_command_exit_count += 1
+            if status == "failed" or nonzero_exit:
                 failed_command_count += 1
             elif exit_code is None and status not in ("completed", "declined"):
                 unknown_command_outcome_count += 1
@@ -112,6 +116,7 @@ def analyze_trace(path):
         "cache_hit_ratio": cache_hit_ratio,
         "shell_command_count": item_counts.pop("command_execution", 0),
         "failed_command_count": failed_command_count,
+        "nonzero_command_exit_count": nonzero_command_exit_count,
         "unknown_command_outcome_count": unknown_command_outcome_count,
         "repeated_commands": {command: count for command, count in commands.items() if count > 1},
         "agent_message_count": item_counts.pop("agent_message", 0),

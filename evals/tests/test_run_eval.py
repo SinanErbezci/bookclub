@@ -116,6 +116,7 @@ class RunEvalTests(unittest.TestCase):
         self.assertEqual(summary["turn_status"], "completed")
         self.assertEqual(summary["tokens"]["uncached_input_tokens"], 8)
         self.assertEqual(summary["cache_hit_ratio"], 0.2)
+        self.assertEqual(summary["nonzero_command_exit_count"], 0)
 
     def test_completed_turn_requires_nonempty_final_answer(self):
         for create_empty_answer in (False, True):

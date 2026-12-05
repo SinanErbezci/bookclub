@@ -24,9 +24,11 @@ python3 evals/analyze_trace.py /path/to/trace.jsonl
   Items without an ID or type are skipped. `other_item_counts` includes types
   such as `mcp_tool_call`, `file_change`, and `reasoning`.
 - A command counts as failed when its status is `failed` or its exit code is
-  nonzero. `unknown_command_outcome_count` tracks commands without an exit
-  code or terminal status. `repeated_commands` maps exact command strings to
-  their counts across distinct items when they occur more than once.
+  nonzero. `nonzero_command_exit_count` counts distinct commands whose last
+  recorded integer exit code is nonzero. `unknown_command_outcome_count` tracks
+  commands without an exit code or terminal status. `repeated_commands` maps
+  exact command strings to their counts across distinct items when they occur
+  more than once.
 - `malformed_line_count` counts skipped lines containing invalid JSON, invalid
   UTF-8, or a JSON value other than an object. Blank lines and unknown event
   types are ignored.
@@ -69,6 +71,59 @@ and a nonempty `final_answer.txt`. A timeout returns `124`, Ctrl+C returns
 Codex exit status or returns `1` for a runner error, a trace without a
 completed turn, or a missing or empty answer. Available artifacts stay in the
 output directory.
+
+## Compare saved runs
+
+Pass one or more run directories per condition. Paths are resolved before
+comparison. Two paths to the same directory in one condition are an error.
+The comparison uses the Python 3.9+ standard library and prints a JSON report
+to standard output.
+
+```sh
+python3 evals/compare_runs.py \
+  --baseline /path/to/baseline/run-001 /path/to/baseline/run-002 \
+  --experimental /path/to/experimental/run-001 /path/to/experimental/run-002
+```
+
+- Per-run `status` and `execution_counts` describe process execution. Execution
+  success requires a zero process exit and no timeout, interruption, or launch
+  error. A recorded timeout takes precedence. If the metadata cannot establish
+  the process outcome, its status is `unknown`.
+- Per-run `evaluation_status` and `counts` describe the evaluation outcome.
+  A successful evaluation requires successful execution, a completed turn, and
+  a nonempty final answer. After a successful execution, a failed turn counts
+  as failed. An incomplete turn or a completed turn with an empty answer counts
+  as incomplete. Missing or invalid evidence needed to establish the outcome,
+  such as an absent summary or final answer, leaves the outcome unknown.
+  `turn_status` and `artifact_issues` give the details.
+- The success, failure, timeout, and combined unsuccessful rates use successful,
+  failed, and timed-out evaluations as their denominator. `rate_denominator`
+  gives the number of evaluations included. Unknown and incomplete outcomes have
+  separate counts, and rates are `null` when no outcome qualifies.
+- Successful evaluations contribute available duration in seconds, input, cached
+  input, uncached input, and output tokens, shell command count, and nonzero
+  command exit count. The comparison reads command metrics from `summary.json`.
+  Older summaries without `nonzero_command_exit_count` leave that metric
+  unavailable. If needed, run `analyze_trace.py` on the saved trace to produce
+  an updated summary.
+- Each metric reports its observation count, mean, median, sample standard
+  deviation (`sample_stdev`), minimum, and maximum. Missing or invalid values
+  are excluded independently for each metric and do not change the evaluation
+  outcome. An empty sample has `null` for all statistics, and a single
+  observation has `null` for `sample_stdev`.
+  Cached and uncached input counts must each fit within total input when it is
+  available. When all three counts are available, uncached input must equal
+  total input minus cached input. Inconsistent cache metrics are flagged and
+  excluded.
+- `differences` reports absolute change as experimental minus baseline, in the
+  original units, and percentage change relative to the baseline. An unavailable
+  statistic yields `null` for both changes. A zero baseline yields `null` for
+  percentage change. Absolute changes in rates are fractions.
+- `configuration_mismatches` lists distinct recorded settings for each field
+  with multiple values across or within conditions. Per-run diagnostics flag
+  missing or invalid settings, dirty working trees, artifact problems, and
+  missing or invalid metrics, including for unsuccessful runs. A `null` dirty
+  flag means the working tree status is unavailable.
 
 ## Tests
 
