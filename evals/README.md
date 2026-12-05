@@ -31,6 +31,47 @@ python3 evals/analyze_trace.py /path/to/trace.jsonl
   UTF-8, or a JSON value other than an object. Blank lines and unknown event
   types are ignored.
 
+## Run an evaluation
+
+Use Python 3.9 or later on a POSIX host with Git and Codex on `PATH`. The
+runner starts a fresh, non-interactive Codex session in the Git working tree
+with a read-only sandbox and approvals disabled. The CLI arguments were
+checked against Codex 0.174.0.
+
+```sh
+python3 evals/run_eval.py \
+  --repo . \
+  --prompt /path/to/prompt.txt \
+  --output-dir /path/to/results/run-001 \
+  --model MODEL \
+  --reasoning-effort high \
+  --timeout 120
+```
+
+Choose a new output directory outside the evaluated repository for every run
+so the artifacts leave its working tree state unchanged. The runner rejects
+existing directories and records the Git state before creating the artifacts.
+
+| Artifact | Contents |
+| --- | --- |
+| `prompt.txt` | Exact copy of the prompt sent to Codex |
+| `trace.jsonl` | Codex stdout, including any partial trace |
+| `stderr.txt` | Codex diagnostics |
+| `final_answer.txt` | The final answer when Codex writes one |
+| `metadata.json` | Git revision and porcelain working tree status, Codex version, requested settings, monotonic duration in seconds, process exit code, timeout flag, and any interruption or launch error |
+| `summary.json` | Trace analyzer output, or an error if the trace cannot be summarized |
+
+The timeout is in seconds and covers the Codex execution. On timeout, Ctrl+C,
+or SIGTERM, the runner stops the Codex process group and saves the available
+results. Exit status `0` requires a successful Codex exit, a completed turn,
+and a nonempty `final_answer.txt`. A timeout returns `124`, Ctrl+C returns
+`130`, and SIGTERM returns `143`. The runner otherwise propagates a nonzero
+Codex exit status or returns `1` for a runner error, a trace without a
+completed turn, or a missing or empty answer. Available artifacts stay in the
+output directory.
+
+## Tests
+
 Run the tests from the repository root.
 
 ```sh
