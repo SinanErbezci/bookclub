@@ -1,0 +1,12 @@
+Investigate how BookClub creates, updates, and deletes book reviews. Trace the
+normal request paths and explain how the book's rating and review count are
+maintained and displayed. Consider sequential behavior, failures, overlapping
+requests, and other relevant write paths.
+
+Report what you verified in the repository, what depends on assumptions, and
+what remains unverified. Cite the Git revision and relevant file paths and
+symbols or lines. Prioritize any changes you recommend and explain how you
+would validate them.
+
+Use local source inspection only. Return a concise report without editing files
+or running the application, tests, or external services.
