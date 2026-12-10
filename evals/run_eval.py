@@ -17,6 +17,10 @@ else:
     from analyze_trace import analyze_trace
 
 
+TERMINATION_GRACE_SECONDS = 0.25
+CLEANUP_TIMEOUT_SECONDS = 2
+
+
 def command_output(command, cwd, *, allow_missing_revision=False):
     result = subprocess.run(
         command, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True,
@@ -30,23 +34,51 @@ def command_output(command, cwd, *, allow_missing_revision=False):
     return result.stdout.rstrip("\n")
 
 
-def terminate_group(process):
-    try:
-        os.killpg(process.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        return process.wait()
+def group_has_live_members(pgid, timeout):
+    # Query only group IDs and process states. Exited children can remain in
+    # the group as zombies until their new parent reaps them.
+    result = subprocess.run(
+        ["/bin/ps", "-A", "-o", "pgid=", "-o", "stat="],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True,
+        check=True, timeout=timeout,
+    )
+    return any(
+        group == str(pgid) and not status.startswith("Z")
+        for group, status in (line.split() for line in result.stdout.splitlines() if line.strip())
+    )
 
-    # Keep the leader unreaped until descendants have had a chance to exit.
-    time.sleep(0.25)
+
+def signal_group(pgid, signum, timeout):
     try:
-        os.killpg(process.pid, signal.SIGKILL)
+        os.killpg(pgid, signum)
     except ProcessLookupError:
-        pass
+        return False
     except PermissionError:
-        # macOS can return EPERM when the group contains only exited processes.
-        if process.poll() is None:
+        # macOS can return EPERM for a group of zombies. A live group is
+        # still a cleanup failure, even when its leader already exited.
+        if group_has_live_members(pgid, timeout):
             raise
-    return process.wait()
+        return False
+    return True
+
+
+def terminate_group(process):
+    deadline = time.monotonic() + CLEANUP_TIMEOUT_SECONDS
+
+    def remaining():
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise TimeoutError(f"Process-group cleanup timed out for group {process.pid}")
+        return seconds
+
+    try:
+        if signal_group(process.pid, signal.SIGTERM, remaining()):
+            time.sleep(min(TERMINATION_GRACE_SECONDS, remaining()))
+            if signal_group(process.pid, signal.SIGKILL, remaining()):
+                while group_has_live_members(process.pid, remaining()):
+                    time.sleep(min(0.02, remaining()))
+    finally:
+        process.wait(timeout=max(0, deadline - time.monotonic()))
 
 
 def execute(command, repo, output, timeout):
@@ -64,6 +96,8 @@ def execute(command, repo, output, timeout):
     process = None
     timed_out = False
     launch_error = None
+    execution_error = None
+    cleanup_error = None
     started = time.monotonic()
     try:
         with (output / "prompt.txt").open("rb") as prompt, \
@@ -79,23 +113,29 @@ def execute(command, repo, output, timeout):
                     launch_error = str(error)
 
             if process is not None:
-                try:
-                    while interrupted_by is None:
-                        remaining = timeout - (time.monotonic() - started)
-                        if remaining <= 0:
-                            timed_out = True
-                            break
-                        try:
-                            process.wait(timeout=min(remaining, 0.1))
-                            break
-                        except subprocess.TimeoutExpired:
-                            pass
-                finally:
-                    if process.returncode is None:
-                        terminate_group(process)
+                while interrupted_by is None:
+                    remaining = timeout - (time.monotonic() - started)
+                    if remaining <= 0:
+                        timed_out = True
+                        break
+                    # Observe the leader's exit without releasing its PID.
+                    # Cleanup still owns that group ID after the leader exits.
+                    status = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+                    if status is not None and status.si_pid:
+                        break
+                    time.sleep(min(remaining, 0.05))
+    except (OSError, ValueError) as error:
+        execution_error = str(error)
     finally:
-        for signum, handler in handlers.items():
-            signal.signal(signum, handler)
+        try:
+            if process is not None:
+                try:
+                    terminate_group(process)
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    cleanup_error = str(error)
+        finally:
+            for signum, handler in handlers.items():
+                signal.signal(signum, handler)
 
     return {
         "duration_seconds": time.monotonic() - started,
@@ -103,6 +143,8 @@ def execute(command, repo, output, timeout):
         "timed_out": timed_out,
         "interrupt_signal": interrupted_by,
         "launch_error": launch_error,
+        "execution_error": execution_error,
+        "cleanup_error": cleanup_error,
     }
 
 
@@ -156,10 +198,14 @@ def run_eval(args):
         "approval_policy": "never",
         **execution,
     })
-    try:
-        summary = analyze_trace(output / "trace.jsonl")
-    except (OSError, ValueError) as error:
-        summary = {"error": str(error)}
+    if execution["cleanup_error"] is not None:
+        print(f"Codex process-group cleanup failed: {execution['cleanup_error']}", file=sys.stderr)
+        summary = {"error": "Trace analysis skipped after process-group cleanup failure."}
+    else:
+        try:
+            summary = analyze_trace(output / "trace.jsonl")
+        except (OSError, ValueError) as error:
+            summary = {"error": str(error)}
     write_json(output / "summary.json", summary)
 
     if execution["timed_out"]:
@@ -169,7 +215,7 @@ def run_eval(args):
     exit_code = execution["exit_code"]
     if exit_code:
         return exit_code if exit_code > 0 else 128 - exit_code
-    if exit_code != 0 or summary.get("turn_status") != "completed":
+    if exit_code != 0 or execution["execution_error"] is not None or summary.get("turn_status") != "completed":
         return 1
     if not final_answer.is_file() or final_answer.stat().st_size == 0:
         print("Codex did not write a nonempty final answer.", file=sys.stderr)

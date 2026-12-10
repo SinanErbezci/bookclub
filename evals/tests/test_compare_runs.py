@@ -55,7 +55,9 @@ class CompareRunsTests(unittest.TestCase):
         self.assertEqual(baseline["counts"], {
             "total": 5, "successful": 3, "failed": 1, "timed_out": 1, "unknown": 0, "incomplete": 0,
         })
-        self.assertEqual(baseline["rates"], {"success": 0.6, "failure": 0.2, "timeout": 0.2, "unsuccessful": 0.4})
+        self.assertEqual(baseline["rates"], {
+            "success": 0.6, "failure": 0.2, "timeout": 0.2, "incomplete": 0, "unknown": 0, "unsuccessful": 0.4,
+        })
         stats = baseline["statistics"]["duration_seconds"]
         self.assertAlmostEqual(stats["sample_stdev"], 13 ** 0.5)
         self.assertEqual({key: value for key, value in stats.items() if key != "sample_stdev"},
@@ -141,8 +143,8 @@ class CompareRunsTests(unittest.TestCase):
         self.assertEqual(baseline["counts"], {
             "total": 8, "successful": 0, "failed": 1, "timed_out": 0, "unknown": 5, "incomplete": 2,
         })
-        self.assertEqual(baseline["rate_denominator"], 1)
-        self.assertEqual(baseline["rates"]["failure"], 1)
+        self.assertEqual(baseline["rate_denominator"], 8)
+        self.assertEqual(baseline["rates"]["failure"], 1 / 8)
         self.assertTrue(all(stats["observations"] == 0 for stats in baseline["statistics"].values()))
         runs = {Path(run["directory"]).name: run for run in baseline["runs"]}
         issues = {name: run["artifact_issues"] for name, run in runs.items()}
@@ -166,25 +168,40 @@ class CompareRunsTests(unittest.TestCase):
         self.assertEqual(report["experimental"]["counts"]["timed_out"], 1)
         self.assertEqual(report["experimental"]["runs"][0]["artifact_issues"], {"summary.json": "missing"})
 
-    def test_rates_use_resolved_evaluations_and_are_null_when_none_are_resolved(self):
+    def test_rates_include_all_attempts_and_are_null_only_for_empty_conditions(self):
         success = self.make_run("success", metadata={"duration_seconds": 5})
         failed = self.make_run("failed-turn", summary={"turn_status": "failed"})
         incomplete = self.make_run("incomplete", summary={"turn_status": "incomplete"})
         unknown = self.make_run("unknown", metadata={"exit_code": None})
+        timeout = self.make_run("timeout", metadata={"timed_out": True})
 
-        report = compare_runs([success, failed, incomplete, unknown], [incomplete, unknown])
+        attempted = [success, failed, incomplete, unknown, timeout]
+        report = compare_runs(attempted, [incomplete, unknown])
 
         baseline = report["baseline"]
-        self.assertEqual(baseline["rate_denominator"], 2)
-        self.assertEqual(baseline["rates"], {"success": 0.5, "failure": 0.5, "timeout": 0, "unsuccessful": 0.5})
+        self.assertEqual(baseline["rate_denominator"], 5)
+        self.assertEqual(baseline["rates"], {
+            "success": 0.2, "failure": 0.2, "timeout": 0.2, "incomplete": 0.2, "unknown": 0.2,
+            "unsuccessful": 0.8,
+        })
         failed_run = baseline["runs"][0]
         self.assertEqual(failed_run["status"], "successful")
         self.assertEqual(failed_run["evaluation_status"], "failed")
         self.assertEqual(baseline["statistics"]["duration_seconds"]["observations"], 1)
         self.assertEqual(baseline["statistics"]["duration_seconds"]["mean"], 5)
-        self.assertEqual(report["experimental"]["rate_denominator"], 0)
-        self.assertEqual(report["experimental"]["rates"], dict.fromkeys(baseline["rates"]))
-        self.assertEqual(report["differences"]["rates"]["success"], {"absolute": None, "percentage": None})
+        self.assertEqual(report["experimental"]["rate_denominator"], 2)
+        self.assertEqual(report["experimental"]["rates"]["success"], 0)
+        self.assertEqual(report["differences"]["rates"]["success"], {"absolute": -0.2, "percentage": -100})
+        empty = compare_runs(attempted, [])["experimental"]
+        self.assertEqual(empty["rate_denominator"], 0)
+        self.assertEqual(empty["rates"], dict.fromkeys(baseline["rates"]))
+
+    def test_cleanup_failure_prevents_success_in_saved_runs(self):
+        run = self.make_run("cleanup-error", metadata={"cleanup_error": "synthetic failure"})
+        baseline = compare_runs([run], [])["baseline"]
+        self.assertEqual(baseline["execution_counts"]["failed"], 1)
+        self.assertEqual(baseline["counts"]["failed"], 1)
+        self.assertEqual(baseline["rates"]["success"], 0)
 
     def test_nonzero_exits_come_from_the_summary_and_legacy_value_is_unavailable(self):
         current = self.make_run("current", summary={

@@ -2,9 +2,9 @@
 
 ## Status and handoff
 
-The user approved the plan. Implementation, documentation, and local
-validation are complete. The installed npm package reports Codex 0.174.0.
-No real Codex processes were launched during implementation or validation.
+The final pre-merge process-group cleanup fix and synthetic validation are
+complete. All 34 evaluation tests passed. No real Codex processes were
+launched during implementation or validation.
 
 ## Objective, context, and scope
 
@@ -12,6 +12,11 @@ Add a standard-library runner and unit tests under `evals/`. Document the CLI
 and artifacts in the existing README. Use the existing analyzer for the
 single-turn JSONL summary. Keep application code, CI, infrastructure, and the
 analyzer outside the change.
+
+The final review follow-up covers cleanup after every launched execution,
+including a successful leader exit while a same-group child remains active.
+The [experiment plan](codex-evaluation-experiment.md) covers controlled
+inputs, evaluator isolation, and comparison rates.
 
 ## Milestones and acceptance criteria
 
@@ -25,6 +30,8 @@ analyzer outside the change.
 - [x] Exercise argument construction, artifact retention, overwrite prevention,
   and POSIX process-group cleanup with local tests.
 - [x] Document invocation, artifacts, and exit behavior.
+- [x] Verify the group is cleaned up before analysis after a successful
+  leader exit and that cleanup failure is recorded and prevents success.
 
 ## Discoveries and decisions
 
@@ -36,6 +43,13 @@ analyzer outside the change.
 - 2026-10-18. Use a POSIX process group to signal Codex and its children on
   timeout or interruption. The target environment is POSIX. Record elapsed
   execution time with the monotonic clock.
+- 2026-12-10. Reaping the leader or skipping cleanup on a zero exit can
+  leave a child writing to artifacts. Use `waitid` with `WNOWAIT` to keep
+  the group ID reserved through cleanup. Bound TERM, KILL, group inspection,
+  and leader reaping with a two-second deadline. Use process group and state
+  fields from `ps` to distinguish a surviving child from exited members when
+  macOS returns `EPERM`. Record a cleanup failure and skip trace analysis
+  when group termination cannot be confirmed.
 
 ## Safety and recovery
 
@@ -43,6 +57,9 @@ The runner gathers Git metadata with `--no-optional-locks` and creates the
 artifact directory exclusively to protect existing results. It configures
 Codex with the read-only sandbox and approval policy `never`. Tests use fake
 Git and Codex executables and temporary directories.
+Cleanup covers the original process group. Descendants that leave the group
+are outside that mechanism. Use the execution environment described in the
+[evaluation README](../../evals/README.md) for scored runs.
 
 ## Validation and evidence
 
@@ -66,9 +83,17 @@ Git and Codex executables and temporary directories.
   confirmed the change is limited to the runner, its tests, the evaluation
   README, and this plan. Application checks and live execution were outside
   the scope of validation.
+- For the final review follow-up, `python3 -B -m unittest discover -s evals/tests -v`
+  passed all 34 tests from the repository root with Python 3.13.3. The first
+  pass was blocked by the workspace sandbox's denial of `/bin/ps`. The rerun
+  used approved local process inspection and the same synthetic fixtures and
+  fake executables. `git diff --check` passed.
 
 ## Independent review and remediation
 
 Local review checked the process lifecycle and artifact contract against the
 acceptance criteria. The process-group tests started a child that ignored
 SIGTERM and verified that the child's file lock was released during cleanup.
+The final review regression verifies the lock is available when analysis
+starts after a successful leader exit. A synthetic cleanup error verifies
+the runner records the error, skips analysis, and returns nonzero.

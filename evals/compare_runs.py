@@ -44,7 +44,9 @@ def execution_status(metadata):
     exit_code = metadata.get("exit_code")
     if timed_out is True:
         return "timed_out"
-    if metadata.get("interrupt_signal") is not None or metadata.get("launch_error") is not None:
+    if any(metadata.get(field) is not None for field in (
+        "interrupt_signal", "launch_error", "execution_error", "cleanup_error",
+    )):
         return "failed"
     if type(exit_code) is int and exit_code != 0:
         return "failed"
@@ -172,7 +174,7 @@ def summarize(values):
     }
 
 
-def summarize_condition(directories):
+def summarize_condition(directories, invalidated):
     runs = []
     execution_counts = {"total": len(directories), "successful": 0, "failed": 0, "timed_out": 0, "unknown": 0}
     counts = {**execution_counts, "incomplete": 0}
@@ -180,27 +182,32 @@ def summarize_condition(directories):
     settings = {field: set() for field in CONFIG_FIELDS}
     for directory in directories:
         report, metrics, configuration = read_run(directory)
+        if directory in invalidated:
+            report["repository_invalidated"] = True
+            report["evaluation_status"] = "unknown"
         runs.append(report)
         execution_counts[report["status"]] += 1
         outcome = report["evaluation_status"]
         counts[outcome] += 1
-        for field, value in configuration.items():
-            settings[field].add(value)
+        if directory not in invalidated:
+            for field, value in configuration.items():
+                settings[field].add(value)
         if outcome == "successful":
             for field, value in metrics.items():
                 samples[field].append(value)
 
-    unsuccessful = counts["failed"] + counts["timed_out"]
-    resolved = counts["successful"] + unsuccessful
+    total = counts["total"]
     return {
         "counts": counts,
         "execution_counts": execution_counts,
-        "rate_denominator": resolved,
+        "rate_denominator": total,
         "rates": {
-            "success": counts["successful"] / resolved if resolved else None,
-            "failure": counts["failed"] / resolved if resolved else None,
-            "timeout": counts["timed_out"] / resolved if resolved else None,
-            "unsuccessful": unsuccessful / resolved if resolved else None,
+            "success": counts["successful"] / total if total else None,
+            "failure": counts["failed"] / total if total else None,
+            "incomplete": counts["incomplete"] / total if total else None,
+            "timeout": counts["timed_out"] / total if total else None,
+            "unknown": counts["unknown"] / total if total else None,
+            "unsuccessful": (total - counts["successful"]) / total if total else None,
         },
         "statistics": {field: summarize(values) for field, values in samples.items()},
         "configuration": {field: sorted(values) for field, values in settings.items()},
@@ -229,11 +236,12 @@ def unique_directories(directories, condition):
     return sorted(resolved)
 
 
-def compare_runs(baseline, experimental):
+def compare_runs(baseline, experimental, *, invalidated=()):
     baseline_paths = unique_directories(baseline, "baseline")
     experimental_paths = unique_directories(experimental, "experimental")
-    baseline = summarize_condition(baseline_paths)
-    experimental = summarize_condition(experimental_paths)
+    invalidated = {Path(directory).resolve() for directory in invalidated}
+    baseline = summarize_condition(baseline_paths, invalidated)
+    experimental = summarize_condition(experimental_paths, invalidated)
     baseline_settings = baseline["configuration"]
     experimental_settings = experimental["configuration"]
     deltas = {

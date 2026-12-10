@@ -35,13 +35,13 @@ python3 evals/analyze_trace.py /path/to/trace.jsonl
 
 ## Run an evaluation
 
-Use Python 3.9 or later on a POSIX host with Git and Codex on `PATH`. The
-runner starts a fresh, non-interactive Codex session in the Git working tree
-with a read-only sandbox and approvals disabled. The CLI arguments were
-checked against Codex 0.174.0.
+Use Python 3.9 or later on a POSIX host with `waitid` and `/bin/ps`. Put Git
+and Codex on `PATH`. The runner starts a fresh, non-interactive Codex session
+in the Git working tree with a read-only sandbox and approvals disabled. The
+CLI arguments were checked against Codex 0.174.0.
 
 ```sh
-python3 evals/run_eval.py \
+python3 -B evals/run_eval.py \
   --repo . \
   --prompt /path/to/prompt.txt \
   --output-dir /path/to/results/run-001 \
@@ -60,14 +60,18 @@ existing directories and records the Git state before creating the artifacts.
 | `trace.jsonl` | Codex stdout, including any partial trace |
 | `stderr.txt` | Codex diagnostics |
 | `final_answer.txt` | The final answer when Codex writes one |
-| `metadata.json` | Git revision and porcelain working tree status, Codex version, requested settings, monotonic duration in seconds, process exit code, timeout flag, and any interruption or launch error |
+| `metadata.json` | Git revision and porcelain working tree status, Codex version, requested settings, monotonic duration in seconds, process exit code, timeout flag, interruption signal, and any launch, execution, or cleanup error |
 | `summary.json` | Trace analyzer output, or an error if the trace cannot be summarized |
 
-The timeout is in seconds and covers the Codex execution. On timeout, Ctrl+C,
-or SIGTERM, the runner stops the Codex process group and saves the available
-results. Exit status `0` requires a successful Codex exit, a completed turn,
-and a nonempty `final_answer.txt`. A timeout returns `124`, Ctrl+C returns
-`130`, and SIGTERM returns `143`. The runner otherwise propagates a nonzero
+The execution timeout is in seconds. After every launched execution, including
+a normal leader exit, the runner performs bounded cleanup of the Codex process
+group before reading the trace. Cleanup can add up to two seconds. If cleanup
+fails, the runner records `cleanup_error` and skips trace analysis because the
+artifacts may still be changing. Descendants that leave the group are outside
+the runner's cleanup mechanism. Exit status `0` requires successful cleanup,
+a zero Codex exit, a completed turn, and a nonempty `final_answer.txt`. A
+timeout returns `124`, Ctrl+C returns `130`, and SIGTERM returns `143`. The
+runner otherwise propagates a nonzero
 Codex exit status or returns `1` for a runner error, a trace without a
 completed turn, or a missing or empty answer. Available artifacts stay in the
 output directory.
@@ -85,10 +89,17 @@ python3 evals/compare_runs.py \
   --experimental /path/to/experimental/run-001 /path/to/experimental/run-002
 ```
 
+The standalone `compare_runs.py` CLI evaluates individual run artifacts without
+experiment-level invalidation context. Rebuilding a paired comparison from run
+directories can incorrectly count Git-invalidated runs as successful and include
+their performance samples. For paired experiments, use the authoritative
+`comparison.json` written by `run_experiment.py`.
+
 - Per-run `status` and `execution_counts` describe process execution. Execution
-  success requires a zero process exit and no timeout, interruption, or launch
-  error. A recorded timeout takes precedence. If the metadata cannot establish
-  the process outcome, its status is `unknown`.
+  success requires a zero process exit and no recorded timeout, interruption,
+  launch, execution, or cleanup error. A recorded timeout takes precedence.
+  If the metadata cannot establish the process outcome, its status is
+  `unknown`.
 - Per-run `evaluation_status` and `counts` describe the evaluation outcome.
   A successful evaluation requires successful execution, a completed turn, and
   a nonempty final answer. After a successful execution, a failed turn counts
@@ -96,10 +107,13 @@ python3 evals/compare_runs.py \
   as incomplete. Missing or invalid evidence needed to establish the outcome,
   such as an absent summary or final answer, leaves the outcome unknown.
   `turn_status` and `artifact_issues` give the details.
-- The success, failure, timeout, and combined unsuccessful rates use successful,
-  failed, and timed-out evaluations as their denominator. `rate_denominator`
-  gives the number of evaluations included. Unknown and incomplete outcomes have
-  separate counts, and rates are `null` when no outcome qualifies.
+- The headline completion rate, `rates.success`, divides successful evaluations
+  by all attempted runs for the condition. Pass every attempted run directory
+  to the comparison, including expected paths for attempts that left no files.
+  `rate_denominator` is the attempted count. Failure, incomplete, timeout, and
+  unknown each have their own count and rate. `rates.unsuccessful` combines
+  those four outcomes. Rates are `null` only when there were zero attempts.
+  Saved reports from earlier harness versions may use the old denominator.
 - Successful evaluations contribute available duration in seconds, input, cached
   input, uncached input, and output tokens, shell command count, and nonzero
   command exit count. The comparison reads command metrics from `summary.json`.
@@ -129,7 +143,8 @@ python3 evals/compare_runs.py \
 
 Use the same Python, Git, and Codex prerequisites as for a single evaluation.
 Both Git working trees must be clean and have a commit. Choose a new output
-directory outside both working trees.
+directory outside both working trees. Follow the controlled checkout procedure
+below for scored single runs and paired experiments.
 
 ```sh
 python3 evals/run_experiment.py \
@@ -158,7 +173,7 @@ experiment exit.
 | `prompt.txt` | The shared prompt snapshot |
 | `trial-000001/baseline/` and `trial-000001/experimental/` | Standard single-run artifacts for each condition, under a numbered directory per pair |
 | `experiment.json` | Configuration, Git revisions, planned pair order, attempted runs, and per-pair `repository_issues` with observed Git state or check errors |
-| `comparison.json` | The standard comparison report for attempts from pairs that passed the Git checks, including partial runs and attempts that left no run artifacts |
+| `comparison.json` | The authoritative paired comparison for all attempts, including partial runs and attempts that left no artifacts. Attempts in Git-invalidated pairs are marked `repository_invalidated`, count as unknown evaluation outcomes, and contribute no performance samples. Their process outcomes remain visible. |
 | `experiment.log` | Timestamped operational log with severity levels, also streamed to stderr |
 
 The operational log records the configuration, total scheduled runs, and each
@@ -168,15 +183,91 @@ the report is written. Prompt contents, raw Codex output, and credentials stay
 out of the operational log.
 
 Failures and timeouts retain available artifacts and the runner continues
-with the next scheduled execution without retrying. Ctrl+C or SIGTERM stops
-the active evaluation, saves available results, and compares the attempts
-made so far. Planned pairs remain listed in the manifest with only the runs
+with the next scheduled execution without retrying. A cleanup failure stops
+dispatch and leaves the manifest status `aborted` unless the experiment was
+interrupted. Ctrl+C or SIGTERM stops the active evaluation, saves available
+results, and compares the attempts made so far. Planned pairs remain listed in
+the manifest with only the runs
 that were attempted. The manifest status is `completed` once the full schedule
 has run, even if individual evaluations failed. An attempt that leaves no
 execution metadata can have an unknown outcome in the comparison. The runner
 exits `0` if all evaluations succeed, `1` for an unsuccessful evaluation or a
 runner error, `130` for Ctrl+C, or `143` for SIGTERM. Use a fresh directory for
 another experiment.
+
+## Prepare controlled checkouts for scored experiments
+
+Keep case prompts under `evals/cases/`. Keep reference answers and rubrics in
+evaluator-only storage outside the application repository and the execution
+environment. For `review-consistency`, the evaluator copies live in the
+separate local `bookclub-evaluator-private/review-consistency/` directory. Keep
+that directory on the evaluator side when setting up an experiment. Score saved
+answers there after the run.
+
+Removing tracked files leaves their Git objects accessible through any
+available history, refs, reflogs, or shared object stores that retain them.
+Commit `77cb7ff` added both evaluator files and remains reachable from the local
+and remote-tracking `chore/agent-evaluation` refs at the time of verification.
+An ordinary Git worktree shares its repository's object database, so an older
+checkout can still expose material added to another ref. The Codex read-only
+sandbox restricts writes. It can still permit reads of Git metadata, sibling
+directories, home-directory files, and other paths available to the process.
+The runner's sandbox flags and Git checks provide no strict read isolation.
+
+For each scored experiment:
+
+1. On the evaluator side, pin the source revisions and inspect the tracked
+   inputs. Stage each condition from a vetted tree in a fresh disposable
+   execution environment with the same input policy. Use an independent Git
+   checkout containing only vetted objects, or stage the approved tracked
+   files into a fresh repository with a local snapshot commit. Record the
+   original revision and the resulting tree and commit IDs. Check that the
+   staged tree matches the intended inputs, including any export rules,
+   submodule contents, and symlink targets. Keep the original repository,
+   shared object stores, history with evaluator material, and other mounts
+   containing evaluator data outside the execution environment. Check that
+   `git rev-parse --git-common-dir` resolves to the intended Git directory
+   and that the repository uses its own object store.
+2. Use a disposable OS account, container, or VM with read access restricted
+   to the approved inputs, harness, tools, and dedicated runtime credentials.
+   Keep evaluator storage, prior results, personal configuration, and
+   unrelated credentials outside that boundary. Start with a controlled
+   environment and configuration rather than inheriting the evaluator's
+   shell environment or home directory. Verify the intended read boundary
+   from the execution context before handing off the prompt.
+3. Check that each checkout is at the recorded revision and that it has no
+   tracked modifications, untracked files, or ignored files. Repeat these
+   checks after execution before scoring. The ordinary runner status check
+   omits ignored files such as `.env`, local tool settings, and caches. A
+   clean status alone misses those differences and possible credentials.
+   Inspect status privately without printing entries or opening file
+   contents. This command prints only whether Git found any entries:
+
+   ```sh
+   python3 -B - <<'PY'
+   import subprocess
+
+   status = subprocess.check_output([
+       "git", "--no-optional-locks", "status", "--porcelain=v1", "-z",
+       "--ignored", "--untracked-files=all", "--ignore-submodules=none",
+   ])
+   if status:
+       raise SystemExit("Checkout contains changes, untracked files, or ignored files.")
+   PY
+   ```
+
+   Run the check in each checkout and any initialized submodule. If it fails,
+   discard the disposable environment and stage a fresh one. The harness
+   leaves ignored files and user configuration untouched.
+4. Supply only the approved prompt and keep run outputs outside the Git
+   checkouts. Use fresh disposable inputs and output paths for each
+   experiment. Transfer the saved artifacts to the evaluator for scoring.
+
+The saved prior experiment revisions had neither evaluator file in their
+commit trees. The artifact metadata records checkout revisions but cannot
+establish which other paths or Git objects were readable during execution.
+See the [experiment plan](../docs/plans/codex-evaluation-experiment.md) for the
+verified revisions.
 
 ## Tests
 

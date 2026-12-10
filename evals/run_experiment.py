@@ -102,13 +102,15 @@ def run_trial(repo, revision, prompt, directory, args, stop_signal, *, logger, l
         return {**outcome, "error": str(error)}
 
     metadata = read_object(directory / "metadata.json", {})
+    if metadata.get("cleanup_error") is not None:
+        outcome["cleanup_error"] = metadata["cleanup_error"]
     if metadata.get("interrupt_signal") is not None or (
         forwarded is not None and process.returncode in (-forwarded, 128 + forwarded)
     ):
         outcome["status"] = "interrupted"
     elif metadata.get("timed_out") is True:
         outcome["status"] = "timed_out"
-    elif process.returncode == 0:
+    elif process.returncode == 0 and "cleanup_error" not in outcome:
         outcome["status"] = "successful"
     return outcome
 
@@ -182,6 +184,7 @@ def _run_experiment(args, logger, formatter):
     }
     interrupted_by = None
     failed = False
+    cleanup_failed = False
 
     def record_signal(signum, _frame):
         nonlocal interrupted_by
@@ -242,26 +245,40 @@ def _run_experiment(args, logger, formatter):
                 for issue in issues:
                     logger.error("%s repository check failed for %s", label, issue["condition"])
                 failed |= outcome["status"] != "successful" or bool(issues)
+                cleanup_failed = "cleanup_error" in outcome
                 checkpoint(manifest, experiment)
-            if interrupted_by is not None:
+                if cleanup_failed:
+                    logger.error("%s could not confirm process-group cleanup. Stopping the experiment.", label)
+                    break
+            if interrupted_by is not None or cleanup_failed:
                 break
 
-        eligible = {condition: [] for condition in repos}
+        attempted = {condition: [] for condition in repos}
+        invalidated = []
         for trial in trials:
-            if not trial["repository_issues"]:
-                for run in trial["runs"]:
-                    eligible[run["condition"]].append(output / run["directory"])
+            for run in trial["runs"]:
+                directory = output / run["directory"]
+                attempted[run["condition"]].append(directory)
+                if trial["repository_issues"]:
+                    invalidated.append(directory)
         comparison = output / "comparison.json"
-        checkpoint(comparison, compare_runs(**eligible))
+        checkpoint(comparison, compare_runs(**attempted, invalidated=invalidated))
         signum = interrupted_by
         experiment["interrupt_signal"] = signum
-        experiment["status"] = "completed" if signum is None else "interrupted"
+        if signum is not None:
+            experiment["status"] = "interrupted"
+        elif cleanup_failed:
+            experiment["status"] = "aborted"
+        else:
+            experiment["status"] = "completed"
         checkpoint(manifest, experiment)
         exit_code = int(failed) if signum is None else 128 + signum
-        if signum is None:
-            logger.info("Experiment completed (exit code %d). Comparison report: %s", exit_code, comparison)
-        else:
+        if signum is not None:
             logger.warning("Experiment interrupted by %s. Comparison report: %s", signal.Signals(signum).name, comparison)
+        elif cleanup_failed:
+            logger.error("Experiment aborted (exit code %d). Comparison report: %s", exit_code, comparison)
+        else:
+            logger.info("Experiment completed (exit code %d). Comparison report: %s", exit_code, comparison)
         return exit_code
     finally:
         for signum, handler in handlers.items():

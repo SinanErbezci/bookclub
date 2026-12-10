@@ -232,6 +232,37 @@ class RunExperimentTests(unittest.TestCase):
         self.assertEqual(comparison["experimental"]["counts"]["timed_out"], 1)
         self.assertEqual(comparison["experimental"]["counts"]["failed"], 1)
 
+    def test_cleanup_failure_stops_dispatch_and_counts_attempt(self):
+        self.write_executable("fake_run_eval.py", """
+            import json
+            import sys
+            from pathlib import Path
+
+            output = Path(sys.argv[sys.argv.index("--output-dir") + 1])
+            output.mkdir()
+            (output / "metadata.json").write_text(json.dumps({
+                "exit_code": 0, "timed_out": False, "cleanup_error": "synthetic failure",
+            }))
+            raise SystemExit(1)
+        """)
+        args = SimpleNamespace(
+            baseline=self.repos["baseline"], experimental=self.repos["experimental"],
+            prompt=self.prompt, output_dir=self.output, trials=2, model="test-model",
+            reasoning_effort="high", timeout=5,
+        )
+        with patch.dict(os.environ, self.env), \
+             patch.object(run_experiment, "RUN_EVAL", self.bin / "fake_run_eval.py"):
+            self.assertEqual(run_experiment.run_experiment(args), 1)
+
+        manifest = self.read_json("experiment.json")
+        self.assertEqual(manifest["status"], "aborted")
+        self.assertEqual([len(trial["runs"]) for trial in manifest["trials"]], [1, 0])
+        self.assertEqual(manifest["trials"][0]["runs"][0]["cleanup_error"], "synthetic failure")
+        comparison = self.read_json("comparison.json")
+        self.assertEqual(comparison["baseline"]["counts"]["failed"], 1)
+        self.assertEqual(comparison["baseline"]["rate_denominator"], 1)
+        self.assertEqual(comparison["experimental"]["rate_denominator"], 0)
+
     def test_revision_change_blocks_later_execution_of_that_condition(self):
         revision = "c" * 40
         self.fake_codex(f"""
@@ -255,9 +286,11 @@ class RunExperimentTests(unittest.TestCase):
         self.assertEqual(len(self.log.read_text().splitlines()), 3)
         comparison = self.read_json("comparison.json")
         for condition in REVISIONS:
-            self.assertEqual(comparison[condition]["counts"]["total"], 0)
+            self.assertEqual(comparison[condition]["counts"]["total"], 2)
+            self.assertEqual(comparison[condition]["counts"]["unknown"], 2)
+            self.assertEqual(comparison[condition]["rates"]["success"], 0)
 
-    def test_dirty_repository_excludes_only_affected_pair_and_keeps_artifacts(self):
+    def test_dirty_repository_invalidates_only_affected_pair_and_keeps_artifacts(self):
         self.fake_codex(f"""
             if attempt == 4:
                 Path({str(self.repos["experimental"] / "dirty")!r}).touch()
@@ -276,11 +309,14 @@ class RunExperimentTests(unittest.TestCase):
             self.assertTrue((self.output / run["directory"] / "final_answer.txt").is_file())
         comparison = self.read_json("comparison.json")
         for condition in REVISIONS:
-            self.assertEqual(comparison[condition]["statistics"]["duration_seconds"]["observations"], 1)
-            self.assertEqual(
-                [run["directory"] for run in comparison[condition]["runs"]],
-                [str(self.output / "trial-000001" / condition)],
-            )
+            report = comparison[condition]
+            self.assertEqual(report["statistics"]["duration_seconds"]["observations"], 1)
+            self.assertEqual(report["rate_denominator"], 2)
+            self.assertEqual(report["rates"]["success"], 0.5)
+            valid, invalid = report["runs"]
+            self.assertEqual(valid["evaluation_status"], "successful")
+            self.assertTrue(invalid["repository_invalidated"])
+            self.assertEqual(invalid["evaluation_status"], "unknown")
 
     def test_preflight_rejects_dirty_tree_for_either_condition(self):
         for repo in self.repos.values():

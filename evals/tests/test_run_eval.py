@@ -5,9 +5,13 @@ import subprocess
 import sys
 import time
 import unittest
+from argparse import Namespace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from textwrap import dedent
+from unittest.mock import patch
+
+from evals import run_eval
 
 if os.name == "posix":
     import fcntl
@@ -111,6 +115,7 @@ class RunEvalTests(unittest.TestCase):
         self.assertGreater(metadata["duration_seconds"], 0)
         self.assertEqual(metadata["exit_code"], 0)
         self.assertFalse(metadata["timed_out"])
+        self.assertIsNone(metadata["cleanup_error"])
         summary = self.read_json("summary.json")
         self.assertEqual(summary["thread_id"], "test-thread")
         self.assertEqual(summary["turn_status"], "completed")
@@ -181,7 +186,7 @@ class RunEvalTests(unittest.TestCase):
         self.assertEqual((self.output / "trace.jsonl").read_bytes(), b"")
         self.assertEqual(self.read_json("summary.json")["turn_status"], "incomplete")
 
-    def fake_codex_with_child(self):
+    def fake_codex_with_child(self, *, leader_exits=False):
         child = dedent("""
             import fcntl
             import os
@@ -198,10 +203,57 @@ class RunEvalTests(unittest.TestCase):
                 time.sleep(15)
         """)
         self.fake_codex(f"""
+            import time
+
             child = subprocess.Popen([sys.executable, "-c", {child!r}])
-            child.wait()
+            if {leader_exits!r}:
+                deadline = time.monotonic() + 3
+                while not Path("child.pid").is_file():
+                    if time.monotonic() >= deadline or child.poll() is not None:
+                        raise SystemExit("Fake child failed to start")
+                    time.sleep(0.01)
+                Path(args[-2]).write_text("A final answer")
+                print('{{"type":"turn.completed"}}', flush=True)
+            else:
+                child.wait()
         """)
         self.addCleanup(self.check_child_stopped)
+
+    def test_successful_leader_exit_cleans_up_live_child_before_analysis(self):
+        self.fake_codex_with_child(leader_exits=True)
+        analyze_trace = run_eval.analyze_trace
+
+        def check_then_analyze(trace):
+            with (self.repo / "child.lock").open() as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return analyze_trace(trace)
+
+        args = Namespace(repo=self.repo, prompt=self.prompt, output_dir=self.output,
+                         model="test-model", reasoning_effort="high", timeout=5)
+        with patch.dict(os.environ, self.env), patch.object(run_eval, "analyze_trace", check_then_analyze):
+            self.assertEqual(run_eval.run_eval(args), 0)
+        metadata = self.read_json("metadata.json")
+        self.assertEqual(metadata["exit_code"], 0)
+        self.assertIsNone(metadata["cleanup_error"])
+
+    def test_cleanup_failure_is_recorded_and_prevents_success_and_analysis(self):
+        self.fake_codex("""
+            Path(args[-2]).write_text("A final answer")
+            print('{"type":"turn.completed"}')
+        """)
+
+        def fail_cleanup(process):
+            self.assertEqual(process.wait(timeout=1), 0)
+            raise PermissionError("synthetic cleanup failure")
+
+        args = Namespace(repo=self.repo, prompt=self.prompt, output_dir=self.output,
+                         model="test-model", reasoning_effort="high", timeout=5)
+        with patch.dict(os.environ, self.env), patch.object(run_eval, "terminate_group", fail_cleanup), \
+             patch.object(run_eval, "analyze_trace") as analyze:
+            self.assertEqual(run_eval.run_eval(args), 1)
+            analyze.assert_not_called()
+        self.assertEqual(self.read_json("metadata.json")["cleanup_error"], "synthetic cleanup failure")
+        self.assertIn("cleanup failure", self.read_json("summary.json")["error"])
 
     def check_child_stopped(self):
         pid_file = self.repo / "child.pid"
