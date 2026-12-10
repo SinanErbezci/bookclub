@@ -8,6 +8,10 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from textwrap import dedent
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from evals import run_experiment
 
 if os.name == "posix":
     import fcntl
@@ -126,6 +130,16 @@ class RunExperimentTests(unittest.TestCase):
         result = self.run_cli(trials=3, baseline=nested_repo_path)
 
         self.assertEqual(result.returncode, 0, result.stderr)
+        log = (self.output / "experiment.log").read_text(encoding="utf-8")
+        self.assertEqual(result.stderr, log)
+        self.assertEqual(result.stdout, "")
+        self.assertRegex(log, r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d{3} INFO Experiment started")
+        self.assertIn("total_runs=6 model='test-model' reasoning_effort='high' timeout=15.0s", log)
+        self.assertIn("Trial 1/3 experimental (run 2/6) started", log)
+        self.assertRegex(log, r"Trial 3/3 experimental \(run 6/6\) finished in \d+\.\d+s: successful")
+        self.assertIn(f"Experiment completed (exit code 0). Comparison report: {self.output / 'comparison.json'}", log)
+        for private_text in ("Describe this repository.", "A final answer", '"turn.started"'):
+            self.assertNotIn(private_text, log)
         self.assertEqual((self.output / "prompt.txt").read_bytes(), PROMPT)
         experiment = self.read_json("experiment.json")
         self.assertEqual(experiment["status"], "completed")
@@ -164,6 +178,29 @@ class RunExperimentTests(unittest.TestCase):
         for condition in REVISIONS:
             self.assertEqual(comparison[condition]["counts"]["successful"], 3)
 
+    def test_heartbeat_uses_monotonic_time_while_process_is_active(self):
+        clock = iter([100, 100, 129.9, 130, 130.1, 159.9, 160])
+        process = Mock(returncode=0)
+        process.poll.side_effect = [None] * 6 + [0]
+        with patch.object(run_experiment.time, "monotonic", side_effect=clock) as monotonic, \
+             patch.object(run_experiment, "clean_revision", return_value=REVISIONS["baseline"]), \
+             patch.object(run_experiment.subprocess, "Popen") as popen:
+            popen.return_value.__enter__.return_value = process
+            logger = Mock()
+            label = "Trial 1/1 baseline (run 1/2)"
+            outcome = run_experiment.run_trial(
+                self.repos["baseline"], REVISIONS["baseline"], self.prompt,
+                self.root / "trial-000001" / "baseline",
+                SimpleNamespace(model="test-model", reasoning_effort="high", timeout=120),
+                lambda: None, logger=logger, label=label,
+            )
+
+        self.assertEqual(outcome, {"status": "successful", "exit_code": 0})
+        self.assertEqual(monotonic.call_count, 7)
+        self.assertEqual([entry.args[1:] for entry in logger.info.call_args_list], [
+            (label, 30), (label, 60),
+        ])
+
     def test_failures_and_timeouts_keep_artifacts_and_do_not_retry(self):
         self.fake_codex("""
             if attempt == 1:
@@ -176,6 +213,9 @@ class RunExperimentTests(unittest.TestCase):
         result = self.run_cli(timeout=3)
 
         self.assertEqual(result.returncode, 1, result.stderr)
+        log = (self.output / "experiment.log").read_text(encoding="utf-8")
+        self.assertRegex(log, r"ERROR Trial 1/2 baseline .*: failed \(exit code 7\)")
+        self.assertRegex(log, r"WARNING Trial 1/2 experimental .*: timed_out \(exit code 124\)")
         experiment = self.read_json("experiment.json")
         runs = [run for trial in experiment["trials"] for run in trial["runs"]]
         self.assertEqual([(run["status"], run["exit_code"]) for run in runs], [
@@ -270,6 +310,7 @@ class RunExperimentTests(unittest.TestCase):
         self.output.mkdir(parents=True)
         (self.output / "experiment.json").write_text("existing manifest")
         (self.output / "comparison.json").write_text("existing comparison")
+        (self.output / "experiment.log").write_text("existing log")
 
         result = self.run_cli()
 
@@ -277,7 +318,8 @@ class RunExperimentTests(unittest.TestCase):
         self.assertIn("Output directory already exists", result.stderr)
         self.assertEqual((self.output / "experiment.json").read_text(), "existing manifest")
         self.assertEqual((self.output / "comparison.json").read_text(), "existing comparison")
-        self.assertEqual(len(list(self.output.iterdir())), 2)
+        self.assertEqual((self.output / "experiment.log").read_text(), "existing log")
+        self.assertEqual(len(list(self.output.iterdir())), 3)
 
     def test_sigint_keeps_completed_and_interrupted_runs_and_skips_remaining_pair(self):
         self.fake_codex(f"""
@@ -306,6 +348,9 @@ class RunExperimentTests(unittest.TestCase):
                         runner.kill()
 
         self.assertEqual(runner.returncode, 130, stderr)
+        log = (self.output / "experiment.log").read_text(encoding="utf-8")
+        self.assertRegex(log, r"WARNING Trial 1/2 experimental .*: interrupted \(exit code 130\)")
+        self.assertIn(f"Experiment interrupted by SIGINT. Comparison report: {self.output / 'comparison.json'}", log)
         with self.ready.with_suffix(".lock").open() as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         experiment = self.read_json("experiment.json")

@@ -159,6 +159,13 @@ experiment exit.
 | `trial-000001/baseline/` and `trial-000001/experimental/` | Standard single-run artifacts for each condition, under a numbered directory per pair |
 | `experiment.json` | Configuration, Git revisions, planned pair order, attempted runs, and per-pair `repository_issues` with observed Git state or check errors |
 | `comparison.json` | The standard comparison report for attempts from pairs that passed the Git checks, including partial runs and attempts that left no run artifacts |
+| `experiment.log` | Timestamped operational log with severity levels, also streamed to stderr |
+
+The operational log records the configuration, total scheduled runs, and each
+run's condition, progress, elapsed time, and outcome. It emits a heartbeat every
+30 seconds while a run is active and records the comparison report path when
+the report is written. Prompt contents, raw Codex output, and credentials stay
+out of the operational log.
 
 Failures and timeouts retain available artifacts and the runner continues
 with the next scheduled execution without retrying. Ctrl+C or SIGTERM stops

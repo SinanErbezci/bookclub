@@ -1,11 +1,13 @@
 """Run alternating pairs of baseline and experimental Codex evaluations."""
 
 import argparse
+import logging
 import math
 import os
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 # A CLI invoked from an evaluated tree must leave that tree clean.
@@ -24,6 +26,7 @@ GIT = ["git", "--no-optional-locks"]
 GIT_REVISION = GIT + ["rev-parse", "--verify", "HEAD"]
 RUN_EVAL = Path(__file__).resolve().with_name("run_eval.py")
 CONDITIONS = {"A": "baseline", "B": "experimental"}
+HEARTBEAT_SECONDS = 30
 
 
 def working_tree_status(repo):
@@ -56,7 +59,7 @@ def check_repositories(repos, revisions, after_condition):
     return issues
 
 
-def run_trial(repo, revision, prompt, directory, args, stop_signal):
+def run_trial(repo, revision, prompt, directory, args, stop_signal, *, logger, label):
     outcome = {"status": "failed", "exit_code": None}
     try:
         directory.parent.mkdir(exist_ok=True)
@@ -73,6 +76,8 @@ def run_trial(repo, revision, prompt, directory, args, stop_signal):
         # The harness runs in its own group. Signal it and let it clean up its
         # Codex process group and finish writing the run artifacts.
         with subprocess.Popen(command, stdin=subprocess.DEVNULL, start_new_session=True) as process:
+            started = time.monotonic()
+            next_heartbeat = started + HEARTBEAT_SECONDS
             forwarded = None
             while process.poll() is None:
                 if forwarded is None and stop_signal() is not None:
@@ -84,6 +89,10 @@ def run_trial(repo, revision, prompt, directory, args, stop_signal):
                     except PermissionError:
                         if process.poll() is None:
                             raise
+                now = time.monotonic()
+                if now >= next_heartbeat:
+                    logger.info("%s heartbeat (active for %.1fs)", label, now - started)
+                    next_heartbeat = now + HEARTBEAT_SECONDS
                 try:
                     process.wait(timeout=0.1)
                 except subprocess.TimeoutExpired:
@@ -111,6 +120,26 @@ def checkpoint(path, data):
 
 
 def run_experiment(args):
+    logger = logging.Logger(__name__, logging.INFO)
+    formatter = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+    stderr = logging.StreamHandler()
+    stderr.setFormatter(formatter)
+    logger.addHandler(stderr)
+    try:
+        return _run_experiment(args, logger, formatter)
+    except KeyboardInterrupt:
+        logger.warning("Experiment interrupted")
+        raise
+    except Exception as error:
+        logger.error("Experiment failed (%s)", type(error).__name__)
+        raise
+    finally:
+        for handler in logger.handlers[:]:
+            logger.removeHandler(handler)
+            handler.close()
+
+
+def _run_experiment(args, logger, formatter):
     if os.name != "posix":
         raise ValueError("The experiment runner requires a POSIX host.")
     if args.trials <= 0:
@@ -168,16 +197,40 @@ def run_experiment(args):
     }
     try:
         output.mkdir(mode=0o700, parents=True, exist_ok=False)
+        file_handler = logging.FileHandler(output / "experiment.log", mode="x", encoding="utf-8")
+        file_handler.setFormatter(formatter)
+        logger.addHandler(file_handler)
+        total_runs = args.trials * len(CONDITIONS)
+        logger.info(
+            "Experiment started: trials=%d total_runs=%d model=%r reasoning_effort=%r timeout=%.1fs "
+            "baseline=%r (%s) experimental=%r (%s) prompt_file=%r output=%r",
+            args.trials, total_runs, args.model, args.reasoning_effort, args.timeout,
+            str(repos["baseline"]), revisions["baseline"],
+            str(repos["experimental"]), revisions["experimental"], str(prompt_source), str(output),
+        )
         prompt.write_bytes(prompt_bytes)
         checkpoint(manifest, experiment)
+        run_number = 0
         for trial in trials:
             for letter in trial["order"]:
                 if interrupted_by is not None:
                     break
                 condition = CONDITIONS[letter]
                 directory = output / f"trial-{trial['number']:06d}" / condition
+                run_number += 1
+                label = f"Trial {trial['number']}/{args.trials} {condition} (run {run_number}/{total_runs})"
+                started = time.monotonic()
+                logger.info("%s started", label)
                 outcome = run_trial(
                     repos[condition], revisions[condition], prompt, directory, args, stop_signal,
+                    logger=logger, label=label,
+                )
+                status = "interrupted" if outcome is None else outcome["status"]
+                level = {"successful": logging.INFO, "failed": logging.ERROR}.get(status, logging.WARNING)
+                logger.log(
+                    level, "%s finished in %.1fs: %s (exit code %s)",
+                    label, time.monotonic() - started, status,
+                    outcome["exit_code"] if outcome is not None else None,
                 )
                 if outcome is None:
                     break
@@ -186,6 +239,8 @@ def run_experiment(args):
                 })
                 issues = check_repositories(repos, revisions, after_condition=condition)
                 trial["repository_issues"].extend(issues)
+                for issue in issues:
+                    logger.error("%s repository check failed for %s", label, issue["condition"])
                 failed |= outcome["status"] != "successful" or bool(issues)
                 checkpoint(manifest, experiment)
             if interrupted_by is not None:
@@ -196,12 +251,18 @@ def run_experiment(args):
             if not trial["repository_issues"]:
                 for run in trial["runs"]:
                     eligible[run["condition"]].append(output / run["directory"])
-        checkpoint(output / "comparison.json", compare_runs(**eligible))
+        comparison = output / "comparison.json"
+        checkpoint(comparison, compare_runs(**eligible))
         signum = interrupted_by
         experiment["interrupt_signal"] = signum
         experiment["status"] = "completed" if signum is None else "interrupted"
         checkpoint(manifest, experiment)
-        return int(failed) if signum is None else 128 + signum
+        exit_code = int(failed) if signum is None else 128 + signum
+        if signum is None:
+            logger.info("Experiment completed (exit code %d). Comparison report: %s", exit_code, comparison)
+        else:
+            logger.warning("Experiment interrupted by %s. Comparison report: %s", signal.Signals(signum).name, comparison)
+        return exit_code
     finally:
         for signum, handler in handlers.items():
             signal.signal(signum, handler)
