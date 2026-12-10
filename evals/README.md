@@ -125,6 +125,52 @@ python3 evals/compare_runs.py \
   missing or invalid metrics, including for unsuccessful runs. A `null` dirty
   flag means the working tree status is unavailable.
 
+## Run a paired experiment
+
+Use the same Python, Git, and Codex prerequisites as for a single evaluation.
+Both Git working trees must be clean and have a commit. Choose a new output
+directory outside both working trees.
+
+```sh
+python3 evals/run_experiment.py \
+  --baseline /path/to/baseline \
+  --experimental /path/to/experimental \
+  --prompt /path/to/prompt.txt \
+  --output-dir /path/to/results/experiment-001 \
+  --trials 4 \
+  --model MODEL \
+  --reasoning-effort high \
+  --timeout 120
+```
+
+`--trials` counts pairs. The first pair runs baseline then experimental
+(AB), the second runs experimental then baseline (BA), and the order
+continues alternating. Only one evaluation runs at a time. Every execution
+gets the same saved prompt bytes, model, reasoning effort, and per-execution
+timeout. The runner records both Git revisions and checks the applicable
+revision and working tree again before each execution. After each attempt it
+checks both repositories. A dirty tree, changed revision, or failed Git check
+invalidates the whole pair, preserves its artifacts, and causes a nonzero
+experiment exit.
+
+| Artifact | Contents |
+| --- | --- |
+| `prompt.txt` | The shared prompt snapshot |
+| `trial-000001/baseline/` and `trial-000001/experimental/` | Standard single-run artifacts for each condition, under a numbered directory per pair |
+| `experiment.json` | Configuration, Git revisions, planned pair order, attempted runs, and per-pair `repository_issues` with observed Git state or check errors |
+| `comparison.json` | The standard comparison report for attempts from pairs that passed the Git checks, including partial runs and attempts that left no run artifacts |
+
+Failures and timeouts retain available artifacts and the runner continues
+with the next scheduled execution without retrying. Ctrl+C or SIGTERM stops
+the active evaluation, saves available results, and compares the attempts
+made so far. Planned pairs remain listed in the manifest with only the runs
+that were attempted. The manifest status is `completed` once the full schedule
+has run, even if individual evaluations failed. An attempt that leaves no
+execution metadata can have an unknown outcome in the comparison. The runner
+exits `0` if all evaluations succeed, `1` for an unsuccessful evaluation or a
+runner error, `130` for Ctrl+C, or `143` for SIGTERM. Use a fresh directory for
+another experiment.
+
 ## Tests
 
 Run the tests from the repository root.

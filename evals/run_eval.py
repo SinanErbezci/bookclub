@@ -42,6 +42,10 @@ def terminate_group(process):
         os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
+    except PermissionError:
+        # macOS can return EPERM when the group contains only exited processes.
+        if process.poll() is None:
+            raise
     return process.wait()
 
 
